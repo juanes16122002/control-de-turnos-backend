@@ -188,40 +188,60 @@ async function validarUbicacion(ubicacion) {
   };
 }
 
-// Eventos asignados al empleado cuyo rango incluye el día local de hoy.
+// Eventos asignados al empleado cuyo rango incluye el día local de `momento` (por defecto, ahora).
 // Mismo orden que subconsultaEventoDe: el primero es el que se usaría automáticamente.
-async function eventosDeHoy(empleadoId) {
+// `completado`: ese día el empleado ya tiene una asistencia cerrada (entrada y salida) en el evento.
+async function eventosDelDia(empleadoId, momento = new Date()) {
   const { rows } = await pool.query(`
-    SELECT ev.id, ev.nombre, em.nombre AS empresa_nombre
+    SELECT ev.id, ev.nombre, em.nombre AS empresa_nombre,
+      EXISTS (
+        SELECT 1 FROM asistencias a
+        WHERE a.empleado_id = $1 AND a.evento_id = ev.id AND a.salida IS NOT NULL
+          AND (a.entrada AT TIME ZONE $2)::date = ($3::timestamptz AT TIME ZONE $2)::date
+      ) AS completado
     FROM eventos ev
     JOIN evento_empleados ee ON ee.evento_id = ev.id
     JOIN empresas em ON em.id = ev.empresa_id
     WHERE ee.empleado_id = $1
-      AND (NOW() AT TIME ZONE $2)::date BETWEEN ev.fecha_inicio AND ev.fecha_fin
+      AND ($3::timestamptz AT TIME ZONE $2)::date BETWEEN ev.fecha_inicio AND ev.fecha_fin
     ORDER BY ev.fecha_inicio DESC, ev.id DESC
-  `, [empleadoId, ZONA_HORARIA]);
+  `, [empleadoId, ZONA_HORARIA, momento]);
   return rows;
 }
 
-// Evento de una entrada del kiosco. Con un solo evento hoy (o ninguno) se resuelve solo;
-// con varios, el técnico debe elegir: devuelve { eventos } para que el kiosco pregunte.
-async function resolverEventoEntrada(empleadoId, eventoId) {
-  const eventos = await eventosDeHoy(empleadoId);
+// Evento de una marca del kiosco hecha para el día de `momento`. Con un solo evento ese día
+// (o ninguno) se resuelve solo; con varios, el técnico debe elegir: devuelve { eventos }
+// para que el kiosco pregunte.
+// Con varios eventos, uno en el que ya marcó entrada y salida ese día queda cerrado:
+// no se puede volver a marcar en él (se devuelve con completado: true para mostrarlo bloqueado).
+async function resolverEvento(empleadoId, eventoId, momento) {
+  const eventos = await eventosDelDia(empleadoId, momento);
+  const varios = eventos.length > 1;
   if (eventoId != null) {
-    if (!eventos.some((ev) => ev.id === eventoId)) {
-      throw new AppError(400, 'No estás asignado a ese evento hoy. Elige otro o avisa al administrador.');
+    const ev = eventos.find((e) => e.id === eventoId);
+    if (!ev) {
+      throw new AppError(400, 'No estás asignado a ese evento ese día. Elige otro o avisa al administrador.');
+    }
+    if (varios && ev.completado) {
+      throw new AppError(409, `Ya marcaste entrada y salida en "${ev.nombre}" ese día. Elige otro evento.`);
     }
     return { eventoId };
   }
-  if (eventos.length > 1) return { eventos };
+  if (varios) {
+    if (eventos.every((e) => e.completado)) {
+      throw new AppError(409, 'Ya marcaste entrada y salida en todos tus eventos de ese día. No puedes volver a marcar.');
+    }
+    return { eventos };
+  }
   return { eventoId: eventos[0]?.id ?? null };
 }
 
 // Registra entrada o salida con la hora del SERVIDOR (no del dispositivo).
 // La ubicación se valida DESPUÉS del PIN: sin PIN válido no se revela la distancia al local,
 // y un rechazo por ubicación no cuenta como intento fallido de PIN.
-// evento_id (solo entrada): el evento elegido cuando el técnico tiene varios hoy.
-// La salida cierra la entrada abierta, que ya tiene su evento.
+// evento_id: el evento elegido cuando el técnico tiene varios ese día. En la entrada se pregunta
+// siempre que haya varios; en la salida solo si la entrada abierta quedó sin evento
+// (p. ej. se marcó antes de asignar los eventos o el administrador se lo quitó).
 exports.marcar = async ({ empleado_id, pin, tipo, ubicacion, evento_id }) => {
   const empleado = await verificarPin(empleado_id, pin);
   const ubicacionValidada = await validarUbicacion(ubicacion);
@@ -233,7 +253,7 @@ exports.marcar = async ({ empleado_id, pin, tipo, ubicacion, evento_id }) => {
       throw new AppError(409, `Ya tienes una entrada registrada a las ${describirMarca(abiertaPrevia.entrada)}. Marca tu salida primero.`);
     }
 
-    const { eventoId, eventos } = await resolverEventoEntrada(empleado.id, evento_id);
+    const { eventoId, eventos } = await resolverEvento(empleado.id, evento_id);
     if (eventos) return { tipo, empleado, requiere_evento: true, eventos };
 
     try {
@@ -253,13 +273,24 @@ exports.marcar = async ({ empleado_id, pin, tipo, ubicacion, evento_id }) => {
   }
 
   // tipo === 'salida'
+  // Entrada abierta sin evento: se resuelve con los eventos del día de la entrada
+  let eventoSalida = null;
+  const abiertaSinEvento = await obtenerAbierta(empleado.id);
+  if (abiertaSinEvento && abiertaSinEvento.evento_id == null) {
+    const { eventoId, eventos } = await resolverEvento(empleado.id, evento_id, abiertaSinEvento.entrada);
+    if (eventos) return { tipo, empleado, requiere_evento: true, eventos };
+    eventoSalida = eventoId;
+  }
+
+  // COALESCE: si la entrada ya tenía evento, se conserva
   const { rows } = await pool.query(
     `UPDATE asistencias
-     SET salida = NOW(), origen_salida = 'kiosco', ubicacion_salida = $3, updated_at = NOW()
+     SET salida = NOW(), origen_salida = 'kiosco', ubicacion_salida = $3, updated_at = NOW(),
+         evento_id = COALESCE(evento_id, $4)
      WHERE empleado_id = $1 AND salida IS NULL
        AND entrada <= NOW() - make_interval(mins => $2)
      RETURNING id`,
-    [empleado.id, MINUTOS_MINIMOS_ENTRE_MARCAS, ubicacionValidada]
+    [empleado.id, MINUTOS_MINIMOS_ENTRE_MARCAS, ubicacionValidada, eventoSalida]
   );
 
   if (rows.length === 0) {
