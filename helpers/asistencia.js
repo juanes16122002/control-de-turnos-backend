@@ -40,4 +40,28 @@ function validarRango(entrada, salida, { ahora = new Date(), toleranciaMs = 0 } 
   return null;
 }
 
-module.exports = { pinValido, calcularDuracionHoras, fechaLocal, validarRango, PIN_REGEX };
+// Nombre en minúsculas, sin tildes ni espacios repetidos: "  José  PÉREZ " -> "jose perez"
+function normalizarNombre(nombre) {
+  return String(nombre ?? '')
+    .normalize('NFD').replace(/\p{M}/gu, '') // quita tildes y diacríticos
+    .toLowerCase()
+    .replace(/[^a-z0-9ñ\s'-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// ¿Lo que escribió el técnico en el kiosco corresponde a este nombre?
+// Cada palabra escrita debe ser una palabra completa del nombre, sin importar orden,
+// mayúsculas ni tildes. Se piden al menos dos palabras (nombre y apellido), salvo que el
+// nombre registrado tenga una sola: así "Juan" no basta para identificar a nadie.
+function nombreCoincide(escrito, nombre) {
+  const palabras = normalizarNombre(escrito).split(' ').filter(Boolean);
+  const delNombre = normalizarNombre(nombre).split(' ').filter(Boolean);
+  if (palabras.length === 0 || delNombre.length === 0) return false;
+  if (palabras.length < Math.min(2, delNombre.length)) return false;
+  return palabras.every((p) => delNombre.includes(p));
+}
+
+module.exports = {
+  pinValido, calcularDuracionHoras, fechaLocal, validarRango, normalizarNombre, nombreCoincide, PIN_REGEX,
+};

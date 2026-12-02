@@ -26,7 +26,7 @@ const CAMPOS = `
   to_char(ev.fecha_fin, 'YYYY-MM-DD') AS fecha_fin,
   ev.created_at, ev.updated_at,
   (SELECT COUNT(*)::int FROM evento_empleados ee WHERE ee.evento_id = ev.id) AS total_empleados,
-  (SELECT COUNT(*)::int FROM asistencias a WHERE a.evento_id = ev.id) AS total_asistencias
+  (SELECT COUNT(*)::int FROM asistencias a WHERE a.evento_id = ev.id AND a.anulada_en IS NULL) AS total_asistencias
 `;
 
 function normalizarEmpleados(ids) {
@@ -75,7 +75,7 @@ async function sincronizarEmpleados(client, eventoId, empleados) {
     );
     await client.query(`
       UPDATE asistencias SET evento_id = NULL, updated_at = NOW()
-      WHERE evento_id = $1 AND empleado_id = ANY($2::int[]) AND turno_id IS NULL
+      WHERE evento_id = $1 AND empleado_id = ANY($2::int[]) AND turno_id IS NULL AND anulada_en IS NULL
     `, [eventoId, quitados]);
   }
 
@@ -101,6 +101,7 @@ async function asociarAsistenciasSinEvento(client, eventoId) {
       AND a.empleado_id = ee.empleado_id
       AND a.evento_id IS NULL
       AND a.turno_id IS NULL
+      AND a.anulada_en IS NULL
       AND (a.entrada AT TIME ZONE $2)::date BETWEEN ev.fecha_inicio AND ev.fecha_fin
   `, [eventoId, ZONA_HORARIA]);
   return rowCount;

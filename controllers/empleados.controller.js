@@ -42,6 +42,15 @@ exports.actualizar = catchAsync(async (req, res) => {
   res.json(empleado);
 });
 
+exports.desactivar = catchAsync(async (req, res) => {
+  const { empleado, eventosQuitados } = await empleadosService.desactivar(Number(req.params.id));
+  res.json({ empleado, eventos_quitados: eventosQuitados });
+});
+
+exports.reactivar = catchAsync(async (req, res) => {
+  res.json(await empleadosService.reactivar(Number(req.params.id)));
+});
+
 exports.eliminar = catchAsync(async (req, res) => {
   const { id } = req.params;
   if (!(await empleadosService.eliminar(Number(id)))) {

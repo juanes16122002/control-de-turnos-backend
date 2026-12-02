@@ -14,7 +14,10 @@ pool.on('error', (err) => {
 // Data API (PostgREST): sin RLS, cualquiera con la anon key podría leerlas
 // (incluido empleados.pin_hash). Activar RLS sin políticas bloquea ese acceso,
 // mientras que el backend —que se conecta como el dueño de las tablas— no se ve afectado.
-const TABLAS = ['empleados', 'empresas', 'turnos', 'refresh_tokens', 'asistencias', 'configuracion', 'eventos', 'evento_empleados'];
+const TABLAS = [
+  'empleados', 'empresas', 'turnos', 'refresh_tokens', 'asistencias', 'configuracion', 'eventos', 'evento_empleados',
+  'asistencias_historial',
+];
 
 async function initDb() {
   await pool.query(`
@@ -115,12 +118,8 @@ async function initDb() {
     )
   `);
 
-  // Un empleado solo puede tener una asistencia abierta (sin salida) a la vez.
-  // Protege contra dobles marcas concurrentes a nivel de BD.
-  await pool.query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS ux_asistencias_abierta
-      ON asistencias (empleado_id) WHERE salida IS NULL
-  `);
+  // La regla "una sola asistencia abierta por persona" (ux_asistencias_abierta_vigente)
+  // se crea más abajo, cuando ya existe la columna anulada_en.
   await pool.query(`
     CREATE INDEX IF NOT EXISTS ix_asistencias_entrada ON asistencias (entrada)
   `);
@@ -176,6 +175,53 @@ async function initDb() {
       ADD COLUMN IF NOT EXISTS evento_id INTEGER REFERENCES eventos(id) ON DELETE SET NULL
   `);
   await pool.query('CREATE INDEX IF NOT EXISTS ix_asistencias_evento ON asistencias (evento_id)');
+
+  // --- Trazabilidad de asistencias ---
+  // Las asistencias no se borran: se anulan con motivo y quedan en la base.
+  await pool.query(`
+    ALTER TABLE asistencias
+      ADD COLUMN IF NOT EXISTS anulada_en TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS anulada_por TEXT,
+      ADD COLUMN IF NOT EXISTS motivo_anulacion TEXT
+  `);
+  // Una sola asistencia abierta por persona, sin contar las anuladas.
+  // Reemplaza a ux_asistencias_abierta (que sí contaba las anuladas).
+  await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_asistencias_abierta_vigente
+      ON asistencias (empleado_id) WHERE salida IS NULL AND anulada_en IS NULL
+  `);
+  await pool.query('DROP INDEX IF EXISTS ux_asistencias_abierta');
+
+  // Historial de cambios del administrador: cada creación manual, corrección, cierre,
+  // anulación o conversión en turno, con los valores antes y después, quién y por qué.
+  // Sin claves foráneas a propósito: el historial se conserva aunque se borre el técnico
+  // (lo que borra sus asistencias en cascada).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS asistencias_historial (
+      id SERIAL PRIMARY KEY,
+      asistencia_id INTEGER NOT NULL,
+      empleado_id INTEGER,
+      empleado_nombre TEXT,
+      accion TEXT NOT NULL CHECK (accion IN ('creada', 'corregida', 'cerrada', 'anulada', 'convertida')),
+      usuario TEXT,
+      motivo TEXT,
+      antes JSONB,
+      despues JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS ix_asistencias_historial_asistencia
+      ON asistencias_historial (asistencia_id, created_at)
+  `);
+
+  // Técnicos desactivados: no se borran (se perderían sus turnos y asistencias), dejan de
+  // poder marcar y de aparecer para asignar, y se pueden reactivar.
+  await pool.query(`
+    ALTER TABLE empleados
+      ADD COLUMN IF NOT EXISTS activo BOOLEAN NOT NULL DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS desactivado_en TIMESTAMPTZ
+  `);
 
   // Idempotente: no falla si RLS ya estaba activo
   for (const tabla of TABLAS) {
