@@ -15,12 +15,20 @@ exports.configKiosco = catchAsync(async (req, res) => {
 });
 
 exports.marcar = catchAsync(async (req, res) => {
-  const { empleado_id, pin, tipo, ubicacion } = req.body;
+  const { empleado_id, pin, tipo, ubicacion, evento_id } = req.body;
   const ubic = ubicacion
     ? { lat: Number(ubicacion.lat), lng: Number(ubicacion.lng), precision_m: ubicacion.precision_m == null ? undefined : Number(ubicacion.precision_m) }
     : null;
-  const resultado = await asistenciaService.marcar({ empleado_id: Number(empleado_id), pin, tipo, ubicacion: ubic });
-  res.status(tipo === 'entrada' ? 201 : 200).json(resultado);
+  const resultado = await asistenciaService.marcar({
+    empleado_id: Number(empleado_id),
+    pin,
+    tipo,
+    ubicacion: ubic,
+    evento_id: evento_id == null ? undefined : Number(evento_id),
+  });
+  // requiere_evento: aún no se registró nada, el técnico debe elegir el evento
+  const creada = tipo === 'entrada' && !resultado.requiere_evento;
+  res.status(creada ? 201 : 200).json(resultado);
 });
 
 // --- Geocerca (admin) ---

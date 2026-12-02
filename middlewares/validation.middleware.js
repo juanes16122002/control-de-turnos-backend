@@ -50,8 +50,8 @@ const turnoValidator = [
 ];
 
 // --- Asistencia ---
-const PIN_REGEX = /^\d{4,6}$/;
-const PIN_MSG = 'El PIN debe tener entre 4 y 6 dígitos numéricos';
+const { PIN_REGEX } = require('../helpers/asistencia');
+const PIN_MSG = 'El PIN debe tener 4 dígitos numéricos';
 const idParam = param('id').isInt({ min: 1 }).withMessage('id inválido');
 
 const marcarAsistenciaValidator = [
@@ -65,6 +65,7 @@ const marcarAsistenciaValidator = [
     .isFloat({ min: -180, max: 180 }).withMessage('Longitud inválida'),
   body('ubicacion.precision_m').optional({ values: 'null' })
     .isFloat({ min: 0, max: 1000000 }).withMessage('Precisión inválida'),
+  body('evento_id').optional({ values: 'null' }).isInt({ min: 1 }).withMessage('Evento inválido'),
   handleErrors,
 ];
 

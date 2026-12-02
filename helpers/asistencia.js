@@ -1,6 +1,7 @@
 const { ZONA_HORARIA } = require('../config/asistencia');
 
-const PIN_REGEX = /^\d{4,6}$/;
+// El PIN del kiosco siempre tiene exactamente 4 dígitos
+const PIN_REGEX = /^\d{4}$/;
 
 function pinValido(pin) {
   return typeof pin === 'string' && PIN_REGEX.test(pin);
