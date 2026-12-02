@@ -2,13 +2,13 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { pinValido, calcularDuracionHoras, fechaLocal, validarRango } = require('../helpers/asistencia');
 
-test('pinValido acepta 4 a 6 dígitos', () => {
+test('pinValido acepta exactamente 4 dígitos', () => {
   assert.strictEqual(pinValido('1234'), true);
-  assert.strictEqual(pinValido('123456'), true);
+  assert.strictEqual(pinValido('0000'), true);
 });
 
 test('pinValido rechaza formatos inválidos', () => {
-  for (const pin of ['123', '1234567', '12a4', '', ' 1234', null, undefined, 1234]) {
+  for (const pin of ['123', '12345', '123456', '12a4', '', ' 1234', null, undefined, 1234]) {
     assert.strictEqual(pinValido(pin), false, `debería rechazar ${JSON.stringify(pin)}`);
   }
 });
