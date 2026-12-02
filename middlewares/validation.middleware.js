@@ -65,6 +65,7 @@ const marcarAsistenciaValidator = [
     .isFloat({ min: -180, max: 180 }).withMessage('Longitud inválida'),
   body('ubicacion.precision_m').optional({ values: 'null' })
     .isFloat({ min: 0, max: 1000000 }).withMessage('Precisión inválida'),
+  body('evento_id').optional({ values: 'null' }).isInt({ min: 1 }).withMessage('Evento inválido'),
   handleErrors,
 ];
 

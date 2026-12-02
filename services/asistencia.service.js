@@ -188,19 +188,59 @@ async function validarUbicacion(ubicacion) {
   };
 }
 
+// Eventos asignados al empleado cuyo rango incluye el día local de hoy.
+// Mismo orden que subconsultaEventoDe: el primero es el que se usaría automáticamente.
+async function eventosDeHoy(empleadoId) {
+  const { rows } = await pool.query(`
+    SELECT ev.id, ev.nombre, em.nombre AS empresa_nombre
+    FROM eventos ev
+    JOIN evento_empleados ee ON ee.evento_id = ev.id
+    JOIN empresas em ON em.id = ev.empresa_id
+    WHERE ee.empleado_id = $1
+      AND (NOW() AT TIME ZONE $2)::date BETWEEN ev.fecha_inicio AND ev.fecha_fin
+    ORDER BY ev.fecha_inicio DESC, ev.id DESC
+  `, [empleadoId, ZONA_HORARIA]);
+  return rows;
+}
+
+// Evento de una entrada del kiosco. Con un solo evento hoy (o ninguno) se resuelve solo;
+// con varios, el técnico debe elegir: devuelve { eventos } para que el kiosco pregunte.
+async function resolverEventoEntrada(empleadoId, eventoId) {
+  const eventos = await eventosDeHoy(empleadoId);
+  if (eventoId != null) {
+    if (!eventos.some((ev) => ev.id === eventoId)) {
+      throw new AppError(400, 'No estás asignado a ese evento hoy. Elige otro o avisa al administrador.');
+    }
+    return { eventoId };
+  }
+  if (eventos.length > 1) return { eventos };
+  return { eventoId: eventos[0]?.id ?? null };
+}
+
 // Registra entrada o salida con la hora del SERVIDOR (no del dispositivo).
 // La ubicación se valida DESPUÉS del PIN: sin PIN válido no se revela la distancia al local,
 // y un rechazo por ubicación no cuenta como intento fallido de PIN.
-exports.marcar = async ({ empleado_id, pin, tipo, ubicacion }) => {
+// evento_id (solo entrada): el evento elegido cuando el técnico tiene varios hoy.
+// La salida cierra la entrada abierta, que ya tiene su evento.
+exports.marcar = async ({ empleado_id, pin, tipo, ubicacion, evento_id }) => {
   const empleado = await verificarPin(empleado_id, pin);
   const ubicacionValidada = await validarUbicacion(ubicacion);
 
   if (tipo === 'entrada') {
+    // Antes de preguntar por el evento: si ya hay una entrada abierta no tiene sentido elegir
+    const abiertaPrevia = await obtenerAbierta(empleado.id);
+    if (abiertaPrevia) {
+      throw new AppError(409, `Ya tienes una entrada registrada a las ${describirMarca(abiertaPrevia.entrada)}. Marca tu salida primero.`);
+    }
+
+    const { eventoId, eventos } = await resolverEventoEntrada(empleado.id, evento_id);
+    if (eventos) return { tipo, empleado, requiere_evento: true, eventos };
+
     try {
       const { rows } = await pool.query(
         `INSERT INTO asistencias (empleado_id, entrada, origen_entrada, ubicacion_entrada, evento_id)
-         VALUES ($2, NOW(), 'kiosco', $3, ${subconsultaEventoDe('$2', 'NOW()', '$1')}) RETURNING id`,
-        [ZONA_HORARIA, empleado.id, ubicacionValidada]
+         VALUES ($1, NOW(), 'kiosco', $2, $3) RETURNING id`,
+        [empleado.id, ubicacionValidada, eventoId]
       );
       return { tipo, empleado, asistencia: await obtenerPorId(rows[0].id) };
     } catch (err) {
