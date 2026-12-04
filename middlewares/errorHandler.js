@@ -1,13 +1,18 @@
 const logger = require('../utils/logger');
 const AppError = require('../utils/AppError');
 
-const SENSITIVE_KEYS = ['contrasena', 'password', 'pass', 'token', 'refreshToken', 'authorization'];
+// Campos que nunca deben quedar en los logs: PIN del kiosco, contraseñas (incluidas la actual y la
+// nueva al cambiarla) y tokens. Se comparan sin distinguir mayúsculas.
+const SENSITIVE_KEYS = new Set([
+  'pin', 'contrasena', 'actual', 'nueva', 'password', 'pass', 'token', 'refreshtoken', 'authorization',
+]);
 
 function sanitizarBody(body) {
   if (!body || typeof body !== 'object') return body;
-  const copy = { ...body };
-  for (const key of SENSITIVE_KEYS) {
-    if (key in copy) copy[key] = '[REDACTED]';
+  if (Array.isArray(body)) return body.map(sanitizarBody);
+  const copy = {};
+  for (const [key, valor] of Object.entries(body)) {
+    copy[key] = SENSITIVE_KEYS.has(key.toLowerCase()) ? '[REDACTED]' : sanitizarBody(valor);
   }
   return copy;
 }
@@ -32,3 +37,4 @@ const errorHandler = (err, req, res, next) => {
 };
 
 module.exports = errorHandler;
+module.exports.sanitizarBody = sanitizarBody; // para pruebas

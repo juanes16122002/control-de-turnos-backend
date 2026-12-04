@@ -55,6 +55,6 @@ pg_restore --clean --if-exists --no-owner --no-acl --exit-on-error --single-tran
 
 echo
 echo "Restauración completa. Filas por tabla:"
-for t in empleados empresas turnos asistencias configuracion; do
+for t in empleados empresas turnos asistencias asistencias_historial eventos evento_empleados configuracion administradores; do
   printf '  %-14s %s\n' "$t" "$(psql "$DESTINO" -Atc "SELECT count(*) FROM public.$t" 2>/dev/null || echo '-')"
 done
