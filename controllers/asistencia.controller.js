@@ -85,7 +85,7 @@ exports.activas = catchAsync(async (req, res) => {
 });
 
 // Quién hizo el cambio y por qué: queda en el historial de la asistencia
-const autoria = (req) => ({ usuario: req.usuario, motivo: req.body?.motivo });
+const autoria = (req) => ({ usuario: req.usuario, adminId: req.admin?.id, motivo: req.body?.motivo });
 
 exports.crear = catchAsync(async (req, res) => {
   const { empleado_id, entrada, salida, observacion, evento_id } = req.body;
