@@ -7,6 +7,9 @@
     "start": "node server.js",
     "migrar:supabase": "node scripts/migrar-a-supabase.js"
   },
+  "engines": {
+    "node": ">=22"
+  },
   "keywords": [],
   "author": "",
   "license": "ISC",
