@@ -6,7 +6,8 @@ const configuracionService = require('./configuracion.service');
 const { subconsultaEventoDe } = require('./eventos.service');
 const { evaluarUbicacion } = require('../helpers/geo');
 const { formatearHora } = require('../helpers/tiempo');
-const { validarRango, fechaLocal } = require('../helpers/asistencia');
+const { validarRango, fechaLocal, nombreCoincide } = require('../helpers/asistencia');
+const { codigosDe } = require('../helpers/comprobante');
 const {
   ZONA_HORARIA,
   PIN_MAX_INTENTOS,
@@ -23,6 +24,7 @@ const CAMPOS = `
   a.id, a.empleado_id, a.entrada, a.salida, a.origen_entrada, a.origen_salida,
   a.observacion, a.turno_id, a.created_at, a.updated_at,
   a.ubicacion_entrada, a.ubicacion_salida,
+  a.anulada_en, a.anulada_por, a.motivo_anulacion,
   e.nombre AS empleado_nombre,
   a.evento_id, ev.nombre AS evento_nombre, ev.empresa_id, em.nombre AS empresa_nombre,
   to_char((a.entrada AT TIME ZONE $1)::date, 'YYYY-MM-DD') AS fecha,
@@ -60,7 +62,14 @@ function eventoSql(eventoId, params, empleadoSql, entradaSql) {
 
 function mapear(row) {
   if (!row) return row;
-  return { ...row, horas: Number((row.horas || 0).toFixed(2)), abierta: row.salida == null };
+  return {
+    ...row,
+    horas: Number((row.horas || 0).toFixed(2)),
+    abierta: row.salida == null && row.anulada_en == null,
+    anulada: row.anulada_en != null,
+    // Código de comprobante vigente de cada marca (ver helpers/comprobante.js)
+    ...codigosDe(row),
+  };
 }
 
 async function obtenerPorId(id, db = pool) {
@@ -74,7 +83,7 @@ async function obtenerPorId(id, db = pool) {
 async function obtenerAbierta(empleadoId) {
   const { rows } = await pool.query(
     `SELECT ${CAMPOS} ${ORIGEN}
-     WHERE a.empleado_id = $2 AND a.salida IS NULL`,
+     WHERE a.empleado_id = $2 AND a.salida IS NULL AND a.anulada_en IS NULL`,
     [ZONA_HORARIA, empleadoId]
   );
   return mapear(rows[0]) || null;
@@ -99,6 +108,9 @@ function describirMarca(valor) {
 // ---------------------------------------------------------------------------
 
 exports.asignarPin = async (empleadoId, pin) => {
+  const { rows: [emp] } = await pool.query('SELECT activo FROM empleados WHERE id = $1', [empleadoId]);
+  if (!emp) return false;
+  if (!emp.activo) throw new AppError(409, 'El técnico está desactivado. Reactívalo antes de asignarle un PIN.');
   const hash = await bcrypt.hash(pin, 10);
   const { rowCount } = await pool.query(
     `UPDATE empleados SET pin_hash = $1, pin_intentos = 0, pin_bloqueado_hasta = NULL WHERE id = $2`,
@@ -115,37 +127,66 @@ exports.quitarPin = async (empleadoId) => {
   return rowCount > 0;
 };
 
-async function verificarPin(empleadoId, pin) {
-  const { rows } = await pool.query(
-    'SELECT id, nombre, pin_hash, pin_intentos, pin_bloqueado_hasta FROM empleados WHERE id = $1',
-    [empleadoId]
-  );
-  const emp = rows[0];
-  // Mismo mensaje para "no existe" y "PIN incorrecto": no revela qué falló
-  if (!emp || !emp.pin_hash) throw new AppError(401, 'Técnico o PIN incorrecto');
+// Hash de relleno: si el nombre no coincide con nadie igual se hace una comparación bcrypt,
+// para que el tiempo de respuesta no delate si el nombre existe.
+const HASH_RELLENO = bcrypt.hashSync('0000', 10);
+const MSG_IDENTIDAD = 'Nombre o PIN incorrecto. Revisa que escribiste tu nombre y apellido.';
 
-  if (emp.pin_bloqueado_hasta && new Date(emp.pin_bloqueado_hasta) > new Date()) {
-    const minutos = Math.ceil((new Date(emp.pin_bloqueado_hasta) - new Date()) / 60000);
+function bloqueadoHasta(emp) {
+  return emp.pin_bloqueado_hasta && new Date(emp.pin_bloqueado_hasta) > new Date()
+    ? new Date(emp.pin_bloqueado_hasta)
+    : null;
+}
+
+// Identifica al técnico por el nombre que escribió y su PIN, sin publicar la lista de técnicos.
+// Candidatos: técnicos con PIN cuyo nombre coincide (ver nombreCoincide). Entre ellos, el PIN
+// decide quién es. Un PIN equivocado suma un intento fallido a cada candidato no bloqueado.
+async function identificar(nombre, pin) {
+  const { rows } = await pool.query(
+    'SELECT id, nombre, pin_hash, pin_intentos, pin_bloqueado_hasta FROM empleados WHERE pin_hash IS NOT NULL AND activo'
+  );
+  const candidatos = rows.filter((e) => nombreCoincide(nombre, e.nombre));
+  if (candidatos.length === 0) {
+    await bcrypt.compare(pin, HASH_RELLENO);
+    throw new AppError(401, MSG_IDENTIDAD);
+  }
+
+  const habilitados = candidatos.filter((e) => !bloqueadoHasta(e));
+  if (habilitados.length === 0) {
+    const hasta = Math.min(...candidatos.map((e) => bloqueadoHasta(e).getTime()));
+    const minutos = Math.ceil((hasta - Date.now()) / 60000);
     throw new AppError(429, `PIN bloqueado por demasiados intentos. Intenta en ${minutos} min o avisa al administrador.`);
   }
 
-  const ok = await bcrypt.compare(pin, emp.pin_hash);
-  if (!ok) {
-    const { rows: [r] } = await pool.query(
-      'UPDATE empleados SET pin_intentos = pin_intentos + 1 WHERE id = $1 RETURNING pin_intentos',
-      [emp.id]
-    );
-    if (r.pin_intentos >= PIN_MAX_INTENTOS) {
-      await pool.query(
-        `UPDATE empleados SET pin_intentos = 0, pin_bloqueado_hasta = NOW() + make_interval(mins => $2) WHERE id = $1`,
-        [emp.id, PIN_BLOQUEO_MINUTOS]
-      );
-      throw new AppError(429, `Demasiados intentos fallidos. PIN bloqueado por ${PIN_BLOQUEO_MINUTOS} minutos.`);
-    }
-    const restantes = PIN_MAX_INTENTOS - r.pin_intentos;
-    throw new AppError(401, `Técnico o PIN incorrecto. Te quedan ${restantes} intento(s).`);
+  const aciertos = [];
+  for (const emp of habilitados) {
+    if (await bcrypt.compare(pin, emp.pin_hash)) aciertos.push(emp);
   }
 
+  if (aciertos.length > 1) {
+    throw new AppError(409, 'Hay más de un técnico con ese nombre y PIN. Escribe tu nombre completo o pide al administrador que cambie tu PIN.');
+  }
+
+  if (aciertos.length === 0) {
+    const { rows: actualizados } = await pool.query(
+      `UPDATE empleados SET pin_intentos = pin_intentos + 1 WHERE id = ANY($1::int[]) RETURNING id, pin_intentos`,
+      [habilitados.map((e) => e.id)]
+    );
+    const aBloquear = actualizados.filter((r) => r.pin_intentos >= PIN_MAX_INTENTOS).map((r) => r.id);
+    if (aBloquear.length) {
+      await pool.query(
+        `UPDATE empleados SET pin_intentos = 0, pin_bloqueado_hasta = NOW() + make_interval(mins => $2) WHERE id = ANY($1::int[])`,
+        [aBloquear, PIN_BLOQUEO_MINUTOS]
+      );
+    }
+    // Solo si ya no queda ningún candidato habilitado se avisa del bloqueo
+    if (aBloquear.length === habilitados.length) {
+      throw new AppError(429, `Demasiados intentos fallidos. PIN bloqueado por ${PIN_BLOQUEO_MINUTOS} minutos.`);
+    }
+    throw new AppError(401, MSG_IDENTIDAD);
+  }
+
+  const emp = aciertos[0];
   if (emp.pin_intentos > 0 || emp.pin_bloqueado_hasta) {
     await pool.query(
       'UPDATE empleados SET pin_intentos = 0, pin_bloqueado_hasta = NULL WHERE id = $1',
@@ -158,13 +199,6 @@ async function verificarPin(empleadoId, pin) {
 // ---------------------------------------------------------------------------
 // Kiosco (público)
 // ---------------------------------------------------------------------------
-
-exports.empleadosKiosco = async () => {
-  const { rows } = await pool.query(
-    'SELECT id, nombre FROM empleados WHERE pin_hash IS NOT NULL ORDER BY nombre'
-  );
-  return rows;
-};
 
 exports.configKiosco = async () => {
   const g = await configuracionService.obtenerGeocerca();
@@ -196,7 +230,7 @@ async function eventosDelDia(empleadoId, momento = new Date()) {
     SELECT ev.id, ev.nombre, em.nombre AS empresa_nombre,
       EXISTS (
         SELECT 1 FROM asistencias a
-        WHERE a.empleado_id = $1 AND a.evento_id = ev.id AND a.salida IS NOT NULL
+        WHERE a.empleado_id = $1 AND a.evento_id = ev.id AND a.salida IS NOT NULL AND a.anulada_en IS NULL
           AND (a.entrada AT TIME ZONE $2)::date = ($3::timestamptz AT TIME ZONE $2)::date
       ) AS completado
     FROM eventos ev
@@ -242,8 +276,8 @@ async function resolverEvento(empleadoId, eventoId, momento) {
 // evento_id: el evento elegido cuando el técnico tiene varios ese día. En la entrada se pregunta
 // siempre que haya varios; en la salida solo si la entrada abierta quedó sin evento
 // (p. ej. se marcó antes de asignar los eventos o el administrador se lo quitó).
-exports.marcar = async ({ empleado_id, pin, tipo, ubicacion, evento_id }) => {
-  const empleado = await verificarPin(empleado_id, pin);
+exports.marcar = async ({ nombre, pin, tipo, ubicacion, evento_id }) => {
+  const empleado = await identificar(nombre, pin);
   const ubicacionValidada = await validarUbicacion(ubicacion);
 
   if (tipo === 'entrada') {
@@ -287,7 +321,7 @@ exports.marcar = async ({ empleado_id, pin, tipo, ubicacion, evento_id }) => {
     `UPDATE asistencias
      SET salida = NOW(), origen_salida = 'kiosco', ubicacion_salida = $3, updated_at = NOW(),
          evento_id = COALESCE(evento_id, $4)
-     WHERE empleado_id = $1 AND salida IS NULL
+     WHERE empleado_id = $1 AND salida IS NULL AND anulada_en IS NULL
        AND entrada <= NOW() - make_interval(mins => $2)
      RETURNING id`,
     [empleado.id, MINUTOS_MINIMOS_ENTRE_MARCAS, ubicacionValidada, eventoSalida]
@@ -302,6 +336,77 @@ exports.marcar = async ({ empleado_id, pin, tipo, ubicacion, evento_id }) => {
   }
 
   return { tipo, empleado, asistencia: await obtenerPorId(rows[0].id) };
+};
+
+// ---------------------------------------------------------------------------
+// Mis marcas (kiosco): el técnico consulta sus propios registros con nombre y PIN
+// ---------------------------------------------------------------------------
+
+// Mes local actual (YYYY-MM)
+function mesActual() {
+  return fechaLocal(new Date()).slice(0, 7);
+}
+
+// Valor original del kiosco de una marca que la administración cambió: el "antes" del
+// primer cambio en que esa marca todavía venía del kiosco. null si nunca vino del kiosco.
+function originalDelKiosco(historial, campo) {
+  const h = historial.find((x) => x.antes && x.antes[`origen_${campo}`] === 'kiosco' && x.antes[campo]);
+  return h ? h.antes[campo] : null;
+}
+
+// Marcas de un mes, incluidas las corregidas (con su hora original) y las anuladas (con el motivo)
+exports.misMarcas = async ({ nombre, pin, mes }) => {
+  const empleado = await identificar(nombre, pin);
+  const periodo = mes || mesActual();
+
+  const { rows } = await pool.query(`
+    SELECT ${CAMPOS} ${ORIGEN}
+    WHERE a.empleado_id = $2 AND to_char(a.entrada AT TIME ZONE $1, 'YYYY-MM') = $3
+    ORDER BY a.entrada
+  `, [ZONA_HORARIA, empleado.id, periodo]);
+  const asistencias = rows.map(mapear);
+
+  const ids = asistencias.filter((a) => a.origen_entrada === 'admin' || a.origen_salida === 'admin').map((a) => a.id);
+  const historiales = {};
+  if (ids.length) {
+    const { rows: hs } = await pool.query(`
+      SELECT asistencia_id, antes FROM asistencias_historial
+      WHERE asistencia_id = ANY($1::int[]) AND antes IS NOT NULL
+      ORDER BY created_at, id
+    `, [ids]);
+    for (const h of hs) (historiales[h.asistencia_id] ||= []).push(h);
+  }
+
+  let totalHoras = 0;
+  const marcas = asistencias.map((a) => {
+    const hist = historiales[a.id] || [];
+    const corregidaEntrada = a.origen_entrada === 'admin';
+    const corregidaSalida = a.origen_salida === 'admin';
+    if (a.salida && !a.anulada) totalHoras += a.horas;
+    return {
+      id: a.id,
+      fecha: a.fecha,
+      entrada: a.entrada,
+      salida: a.salida,
+      horas: a.salida ? a.horas : null,
+      evento_nombre: a.evento_nombre,
+      empresa_nombre: a.empresa_nombre,
+      abierta: a.abierta,
+      anulada: a.anulada,
+      motivo_anulacion: a.motivo_anulacion,
+      // La administración registró o cambió la hora: se muestra la original del kiosco si la hubo
+      corregida_entrada: corregidaEntrada,
+      corregida_salida: corregidaSalida,
+      entrada_original: corregidaEntrada ? originalDelKiosco(hist, 'entrada') : null,
+      salida_original: corregidaSalida ? originalDelKiosco(hist, 'salida') : null,
+      distancia_entrada_m: a.ubicacion_entrada?.distancia_m ?? null,
+      distancia_salida_m: a.ubicacion_salida?.distancia_m ?? null,
+      codigo_entrada: a.codigo_entrada,
+      codigo_salida: a.codigo_salida,
+    };
+  });
+
+  return { empleado, mes: periodo, marcas, total_horas: Number(totalHoras.toFixed(2)) };
 };
 
 // ---------------------------------------------------------------------------
@@ -333,8 +438,14 @@ function construirFiltros({ desde, hasta, empleado_id, estado, evento_id, empres
     params.push(empresa_id);
     cond.push(`ev.empresa_id = $${params.length}`);
   }
-  if (estado === 'abiertas') cond.push('a.salida IS NULL');
-  if (estado === 'cerradas') cond.push('a.salida IS NOT NULL');
+  // Las anuladas solo se ven al pedirlas expresamente; no cuentan en horas ni exportaciones
+  if (estado === 'anuladas') {
+    cond.push('a.anulada_en IS NOT NULL');
+  } else {
+    cond.push('a.anulada_en IS NULL');
+    if (estado === 'abiertas') cond.push('a.salida IS NULL');
+    if (estado === 'cerradas') cond.push('a.salida IS NOT NULL');
+  }
   return { where: cond.length ? `WHERE ${cond.join(' AND ')}` : '', params };
 }
 
@@ -392,80 +503,177 @@ exports.activas = async () => {
   const { rows } = await pool.query(`
     SELECT ${CAMPOS}
     ${ORIGEN}
-    WHERE a.salida IS NULL
+    WHERE a.salida IS NULL AND a.anulada_en IS NULL
     ORDER BY a.entrada
   `, [ZONA_HORARIA]);
   return rows.map(mapear);
 };
 
-exports.crear = async ({ empleado_id, entrada, salida, observacion, evento_id }) => {
+// ---------------------------------------------------------------------------
+// Historial de cambios (trazabilidad)
+// ---------------------------------------------------------------------------
+
+// Campos que se guardan en el historial (antes / después de cada cambio)
+const CAMPOS_HISTORIAL = [
+  'entrada', 'salida', 'evento_id', 'evento_nombre', 'observacion',
+  'origen_entrada', 'origen_salida', 'turno_id', 'anulada_en', 'motivo_anulacion',
+];
+
+function foto(a) {
+  if (!a) return null;
+  return Object.fromEntries(CAMPOS_HISTORIAL.map((k) => [k, a[k] ?? null]));
+}
+
+async function registrarHistorial(db, { asistencia, accion, usuario, motivo, antes, despues }) {
+  await db.query(`
+    INSERT INTO asistencias_historial
+      (asistencia_id, empleado_id, empleado_nombre, accion, usuario, motivo, antes, despues)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+  `, [
+    asistencia.id, asistencia.empleado_id, asistencia.empleado_nombre, accion,
+    usuario || null, motivo?.trim() || null,
+    antes ? JSON.stringify(foto(antes)) : null,
+    despues ? JSON.stringify(foto(despues)) : null,
+  ]);
+}
+
+async function enTransaccion(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await fn(client);
+    await client.query('COMMIT');
+    return r;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// Bloquea la fila durante la transacción y devuelve la asistencia completa (o null)
+async function obtenerParaModificar(client, id) {
+  const { rowCount } = await client.query('SELECT 1 FROM asistencias WHERE id = $1 FOR UPDATE', [id]);
+  return rowCount ? obtenerPorId(id, client) : null;
+}
+
+exports.historial = async (id) => {
+  const { rows } = await pool.query(`
+    SELECT id, asistencia_id, accion, usuario, motivo, antes, despues, created_at
+    FROM asistencias_historial
+    WHERE asistencia_id = $1
+    ORDER BY created_at, id
+  `, [id]);
+  return rows;
+};
+
+// ---------------------------------------------------------------------------
+// Cambios del administrador: todos quedan en el historial
+// ---------------------------------------------------------------------------
+
+exports.crear = async ({ empleado_id, entrada, salida, observacion, evento_id }, { usuario, motivo } = {}) => {
   const errorRango = validarRango(entrada, salida, { toleranciaMs: TOLERANCIA_FUTURO_MS });
   if (errorRango) throw new AppError(400, errorRango);
 
   const params = [empleado_id, entrada, salida || null, salida ? 'admin' : null, observacion || null];
   const evento = eventoSql(evento_id, params, '$1::int', '$2::timestamptz');
   try {
-    const { rows } = await pool.query(`
-      INSERT INTO asistencias (empleado_id, entrada, salida, origen_entrada, origen_salida, observacion, evento_id)
-      VALUES ($1, $2, $3, 'admin', $4, $5, ${evento})
-      RETURNING id
-    `, params);
-    return obtenerPorId(rows[0].id);
+    return await enTransaccion(async (client) => {
+      const { rows } = await client.query(`
+        INSERT INTO asistencias (empleado_id, entrada, salida, origen_entrada, origen_salida, observacion, evento_id)
+        VALUES ($1, $2, $3, 'admin', $4, $5, ${evento})
+        RETURNING id
+      `, params);
+      const creada = await obtenerPorId(rows[0].id, client);
+      await registrarHistorial(client, {
+        asistencia: creada, accion: 'creada', usuario, motivo: motivo || observacion, despues: creada,
+      });
+      return creada;
+    });
   } catch (err) {
     throw errorReferencia(err) || traducirErrorPg(err);
   }
 };
 
-// evento_id: undefined conserva el evento actual, null lo quita, número lo cambia
-exports.actualizar = async (id, { entrada, salida, observacion, evento_id }) => {
-  const actual = await obtenerPorId(id);
-  if (!actual) return null;
-  if (actual.turno_id) {
-    throw new AppError(409, 'Esta asistencia ya fue convertida en turno. Edita el turno o elimínalo primero.');
-  }
-
-  const errorRango = validarRango(entrada, salida, { toleranciaMs: TOLERANCIA_FUTURO_MS });
-  if (errorRango) throw new AppError(400, errorRango);
-
-  // Si el admin agrega/cambia la salida, queda registrado como corrección manual
-  const salidaCambio = !actual.salida || !salida
-    || new Date(salida).getTime() !== new Date(actual.salida).getTime();
-  const origenSalida = salida ? (salidaCambio ? 'admin' : actual.origen_salida) : null;
-
-  const eventoFinal = evento_id === undefined ? actual.evento_id : (evento_id ? Number(evento_id) : null);
+// evento_id: undefined conserva el evento actual, null lo quita, número lo cambia.
+// El motivo es obligatorio (lo exige el validador) y queda en el historial con los valores anteriores.
+exports.actualizar = async (id, { entrada, salida, observacion, evento_id }, { usuario, motivo, accion = 'corregida' } = {}) => {
   try {
-    await pool.query(`
-      UPDATE asistencias
-      SET entrada = $1, salida = $2, origen_salida = $3, observacion = $4, evento_id = $5, updated_at = NOW()
-      WHERE id = $6
-    `, [entrada, salida || null, origenSalida, observacion ?? actual.observacion, eventoFinal, id]);
+    return await enTransaccion(async (client) => {
+      const actual = await obtenerParaModificar(client, id);
+      if (!actual) return null;
+      if (actual.anulada) throw new AppError(409, 'Esta asistencia está anulada y no se puede modificar.');
+      if (actual.turno_id) {
+        throw new AppError(409, 'Esta asistencia ya fue convertida en turno. Edita el turno o elimínalo primero.');
+      }
+
+      const errorRango = validarRango(entrada, salida, { toleranciaMs: TOLERANCIA_FUTURO_MS });
+      if (errorRango) throw new AppError(400, errorRango);
+
+      // Si el admin agrega/cambia la salida, queda registrado como corrección manual
+      const salidaCambio = !actual.salida || !salida
+        || new Date(salida).getTime() !== new Date(actual.salida).getTime();
+      const origenSalida = salida ? (salidaCambio ? 'admin' : actual.origen_salida) : null;
+      // Si cambia la entrada, también queda como manual (la original sigue en el historial)
+      const entradaCambio = new Date(entrada).getTime() !== new Date(actual.entrada).getTime();
+      const origenEntrada = entradaCambio ? 'admin' : actual.origen_entrada;
+
+      const eventoFinal = evento_id === undefined ? actual.evento_id : (evento_id ? Number(evento_id) : null);
+      await client.query(`
+        UPDATE asistencias
+        SET entrada = $1, salida = $2, origen_entrada = $3, origen_salida = $4, observacion = $5,
+            evento_id = $6, updated_at = NOW()
+        WHERE id = $7
+      `, [entrada, salida || null, origenEntrada, origenSalida, observacion ?? actual.observacion, eventoFinal, id]);
+
+      const nueva = await obtenerPorId(id, client);
+      await registrarHistorial(client, { asistencia: nueva, accion, usuario, motivo, antes: actual, despues: nueva });
+      return nueva;
+    });
   } catch (err) {
     throw errorReferencia(err) || traducirErrorPg(err);
   }
-  return obtenerPorId(id);
 };
 
-exports.cerrar = async (id, { salida, observacion }) => {
+exports.cerrar = async (id, { salida, observacion }, { usuario, motivo } = {}) => {
   const actual = await obtenerPorId(id);
   if (!actual) return null;
+  if (actual.anulada) throw new AppError(409, 'Esta asistencia está anulada');
   if (!actual.abierta) throw new AppError(409, 'La asistencia ya tiene salida registrada');
   const fin = salida || new Date().toISOString();
-  return exports.actualizar(id, { entrada: actual.entrada, salida: fin, observacion });
+  return exports.actualizar(id, { entrada: actual.entrada, salida: fin, observacion }, {
+    usuario, motivo: motivo || 'Salida registrada por el administrador', accion: 'cerrada',
+  });
 };
 
-exports.eliminar = async (id) => {
-  const { rowCount } = await pool.query('DELETE FROM asistencias WHERE id = $1', [id]);
-  return rowCount > 0;
-};
+// Las asistencias no se borran: se anulan con motivo. Siguen en la base y en el historial,
+// pero no cuentan en horas, exportaciones ni en el kiosco.
+exports.anular = async (id, { usuario, motivo }) => enTransaccion(async (client) => {
+  const actual = await obtenerParaModificar(client, id);
+  if (!actual) return null;
+  if (actual.anulada) throw new AppError(409, 'Esta asistencia ya estaba anulada');
+  if (actual.turno_id) {
+    throw new AppError(409, `Esta asistencia ya fue convertida en el turno #${actual.turno_id}. Elimina el turno antes de anularla.`);
+  }
+  await client.query(`
+    UPDATE asistencias
+    SET anulada_en = NOW(), anulada_por = $2, motivo_anulacion = $3, updated_at = NOW()
+    WHERE id = $1
+  `, [id, usuario || null, motivo.trim()]);
+  const nueva = await obtenerPorId(id, client);
+  await registrarHistorial(client, { asistencia: nueva, accion: 'anulada', usuario, motivo, antes: actual, despues: nueva });
+  return nueva;
+});
 
 // Crea un turno (con cálculo de sueldo) a partir de una asistencia cerrada.
 // Transaccional: o se crea el turno y se vincula, o no pasa nada.
-exports.convertirEnTurno = async (id, { nombre_evento, area, empresa_id }) => {
+exports.convertirEnTurno = async (id, { nombre_evento, area, empresa_id }, { usuario } = {}) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(`
-      SELECT a.id, a.empleado_id, a.entrada, a.salida, a.turno_id,
+      SELECT a.id, a.empleado_id, a.entrada, a.salida, a.turno_id, a.anulada_en,
              to_char((a.entrada AT TIME ZONE $1)::date, 'YYYY-MM-DD') AS fecha,
              ev.nombre AS evento_nombre, ev.empresa_id AS evento_empresa_id
       FROM asistencias a
@@ -475,6 +683,7 @@ exports.convertirEnTurno = async (id, { nombre_evento, area, empresa_id }) => {
     const a = rows[0];
 
     if (!a) throw new AppError(404, 'Asistencia no encontrada');
+    if (a.anulada_en) throw new AppError(409, 'Esta asistencia está anulada y no se puede convertir en turno.');
     if (!a.salida) throw new AppError(409, 'La asistencia no tiene salida. Ciérrala antes de convertirla en turno.');
     if (a.turno_id) throw new AppError(409, 'Esta asistencia ya fue convertida en turno');
 
@@ -492,10 +701,15 @@ exports.convertirEnTurno = async (id, { nombre_evento, area, empresa_id }) => {
       area,
     }, client);
 
+    const antes = await obtenerPorId(id, client);
     await client.query(
       'UPDATE asistencias SET turno_id = $1, updated_at = NOW() WHERE id = $2',
       [turno.id, id]
     );
+    const despues = await obtenerPorId(id, client);
+    await registrarHistorial(client, {
+      asistencia: despues, accion: 'convertida', usuario, motivo: `Turno #${turno.id}`, antes, despues,
+    });
     await client.query('COMMIT');
     return { asistencia: await obtenerPorId(id), turno };
   } catch (err) {

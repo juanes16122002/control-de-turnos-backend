@@ -1,11 +1,12 @@
 const { pool } = require('../db');
 const AppError = require('../utils/AppError');
 const { TARIFA_HORA, TARIFA_HORA_EXTRA } = require('../config/tarifas');
+const { ZONA_HORARIA } = require('../config/asistencia');
 
 // Columnas públicas: nunca exponer pin_hash ni datos de bloqueo
-const COLUMNAS = `id, nombre, tarifa_hora, tarifa_hora_extra, (pin_hash IS NOT NULL) AS tiene_pin`;
+const COLUMNAS = `id, nombre, tarifa_hora, tarifa_hora_extra, (pin_hash IS NOT NULL) AS tiene_pin, activo, desactivado_en`;
 
-// Incluye cuántos turnos, eventos y asistencias tiene cada técnico (al eliminarlo se borran turnos y asistencias)
+// Incluye a los inactivos (campo activo) y cuántos turnos, eventos y asistencias tiene cada técnico
 exports.listar = async () => {
   const { rows } = await pool.query(`
     SELECT ${COLUMNAS},
@@ -74,7 +75,63 @@ exports.actualizar = async (id, data) => {
   return rows[0] || null;
 };
 
+// Desactivar en vez de borrar: conserva turnos, asistencias e historial. Quita el PIN (ya no
+// puede marcar) y lo saca de los eventos que aún no terminan; los eventos pasados lo conservan.
+exports.desactivar = async (id) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [emp] } = await client.query('SELECT id, activo FROM empleados WHERE id = $1 FOR UPDATE', [id]);
+    if (!emp) throw new AppError(404, 'Técnico no encontrado');
+    if (!emp.activo) throw new AppError(409, 'El técnico ya estaba desactivado');
+    const { rows: [abierta] } = await client.query(
+      'SELECT 1 FROM asistencias WHERE empleado_id = $1 AND salida IS NULL AND anulada_en IS NULL LIMIT 1', [id]
+    );
+    if (abierta) {
+      throw new AppError(409, 'El técnico tiene una entrada sin salida. Registra su salida o anúlala antes de desactivarlo.');
+    }
+    const { rowCount: eventosQuitados } = await client.query(`
+      DELETE FROM evento_empleados ee USING eventos ev
+      WHERE ee.evento_id = ev.id AND ee.empleado_id = $1
+        AND ev.fecha_fin >= (NOW() AT TIME ZONE $2)::date
+    `, [id, ZONA_HORARIA]);
+    const { rows: [actualizado] } = await client.query(`
+      UPDATE empleados
+      SET activo = FALSE, desactivado_en = NOW(), pin_hash = NULL, pin_intentos = 0, pin_bloqueado_hasta = NULL
+      WHERE id = $1 RETURNING ${COLUMNAS}
+    `, [id]);
+    await client.query('COMMIT');
+    return { empleado: actualizado, eventosQuitados };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+};
+
+// Vuelve a habilitarlo. Para marcar necesita un PIN nuevo (el anterior se borró al desactivarlo).
+exports.reactivar = async (id) => {
+  const { rows: [emp] } = await pool.query(
+    `UPDATE empleados SET activo = TRUE, desactivado_en = NULL WHERE id = $1 RETURNING ${COLUMNAS}`, [id]
+  );
+  if (!emp) throw new AppError(404, 'Técnico no encontrado');
+  return emp;
+};
+
+// Solo se borra un técnico sin turnos ni asistencias (p. ej. creado por error). Si tiene
+// registros, hay que desactivarlo: borrarlo se llevaría en cascada su historial de trabajo.
 exports.eliminar = async (id) => {
+  const { rows: [emp] } = await pool.query(`
+    SELECT
+      (SELECT COUNT(*)::int FROM turnos WHERE empleado_id = $1) AS turnos,
+      (SELECT COUNT(*)::int FROM asistencias WHERE empleado_id = $1) AS asistencias
+    FROM empleados WHERE id = $1
+  `, [id]);
+  if (!emp) return false;
+  if (emp.turnos > 0 || emp.asistencias > 0) {
+    throw new AppError(409, 'Este técnico tiene turnos o asistencias registrados y no se puede eliminar. Desactívalo: se conserva su historial y deja de poder marcar.');
+  }
   const result = await pool.query('DELETE FROM empleados WHERE id = $1', [id]);
   return result.rowCount > 0;
 };

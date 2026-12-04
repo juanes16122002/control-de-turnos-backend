@@ -22,6 +22,8 @@ router.post('/asistencias', v.asistenciaCrearValidator, asistencia.crear);
 router.put('/asistencias/:id', v.asistenciaActualizarValidator, asistencia.actualizar);
 router.post('/asistencias/:id/cerrar', v.asistenciaCerrarValidator, asistencia.cerrar);
 router.post('/asistencias/:id/convertir', v.convertirTurnoValidator, asistencia.convertir);
-router.delete('/asistencias/:id', v.idParam, v.handleErrors, asistencia.eliminar);
+// Las asistencias no se borran: se anulan con motivo (trazabilidad)
+router.post('/asistencias/:id/anular', v.asistenciaAnularValidator, asistencia.anular);
+router.get('/asistencias/:id/historial', v.idParam, v.handleErrors, asistencia.historial);
 
 module.exports = router;

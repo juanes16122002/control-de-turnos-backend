@@ -6,21 +6,17 @@ const AppError = require('../utils/AppError');
 
 // --- Kiosco (público) ---
 
-exports.empleadosKiosco = catchAsync(async (req, res) => {
-  res.json(await asistenciaService.empleadosKiosco());
-});
-
 exports.configKiosco = catchAsync(async (req, res) => {
   res.json(await asistenciaService.configKiosco());
 });
 
 exports.marcar = catchAsync(async (req, res) => {
-  const { empleado_id, pin, tipo, ubicacion, evento_id } = req.body;
+  const { nombre, pin, tipo, ubicacion, evento_id } = req.body;
   const ubic = ubicacion
     ? { lat: Number(ubicacion.lat), lng: Number(ubicacion.lng), precision_m: ubicacion.precision_m == null ? undefined : Number(ubicacion.precision_m) }
     : null;
   const resultado = await asistenciaService.marcar({
-    empleado_id: Number(empleado_id),
+    nombre,
     pin,
     tipo,
     ubicacion: ubic,
@@ -29,6 +25,23 @@ exports.marcar = catchAsync(async (req, res) => {
   // requiere_evento: aún no se registró nada, el técnico debe elegir el evento
   const creada = tipo === 'entrada' && !resultado.requiere_evento;
   res.status(creada ? 201 : 200).json(resultado);
+});
+
+// Mis marcas: POST para que el PIN no viaje en la URL (ni quede en logs ni en el historial)
+exports.misMarcas = catchAsync(async (req, res) => {
+  const { nombre, pin, mes } = req.body;
+  res.json(await asistenciaService.misMarcas({ nombre, pin, mes }));
+});
+
+exports.misMarcasPdf = catchAsync(async (req, res) => {
+  const { nombre, pin, mes } = req.body;
+  const datos = await asistenciaService.misMarcas({ nombre, pin, mes });
+  const archivo = `mis_marcas_${datos.mes}.pdf`;
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename=${archivo}`);
+  // Datos personales: que ningún proxy ni el navegador los guarde
+  res.setHeader('Cache-Control', 'no-store');
+  exportService.generarPDFMisMarcas(datos, res);
 });
 
 // --- Geocerca (admin) ---
@@ -58,7 +71,7 @@ exports.quitarPin = catchAsync(async (req, res) => {
   if (!(await asistenciaService.quitarPin(Number(req.params.id)))) {
     throw new AppError(404, 'Técnico no encontrado');
   }
-  res.json({ message: 'PIN eliminado. El técnico ya no aparece en el kiosco.' });
+  res.json({ message: 'PIN eliminado. El técnico ya no puede marcar en el kiosco.' });
 });
 
 // --- Asistencias (admin) ---
@@ -71,36 +84,49 @@ exports.activas = catchAsync(async (req, res) => {
   res.json(await asistenciaService.activas());
 });
 
+// Quién hizo el cambio y por qué: queda en el historial de la asistencia
+const autoria = (req) => ({ usuario: req.usuario, motivo: req.body?.motivo });
+
 exports.crear = catchAsync(async (req, res) => {
   const { empleado_id, entrada, salida, observacion, evento_id } = req.body;
-  const asistencia = await asistenciaService.crear({ empleado_id: Number(empleado_id), entrada, salida, observacion, evento_id });
+  const asistencia = await asistenciaService.crear(
+    { empleado_id: Number(empleado_id), entrada, salida, observacion, evento_id }, autoria(req)
+  );
   res.status(201).json(asistencia);
 });
 
 exports.actualizar = catchAsync(async (req, res) => {
   const { entrada, salida, observacion, evento_id } = req.body;
-  const asistencia = await asistenciaService.actualizar(Number(req.params.id), { entrada, salida, observacion, evento_id });
+  const asistencia = await asistenciaService.actualizar(
+    Number(req.params.id), { entrada, salida, observacion, evento_id }, autoria(req)
+  );
   if (!asistencia) throw new AppError(404, 'Asistencia no encontrada');
   res.json(asistencia);
 });
 
 exports.cerrar = catchAsync(async (req, res) => {
   const { salida, observacion } = req.body || {};
-  const asistencia = await asistenciaService.cerrar(Number(req.params.id), { salida, observacion });
+  const asistencia = await asistenciaService.cerrar(Number(req.params.id), { salida, observacion }, autoria(req));
   if (!asistencia) throw new AppError(404, 'Asistencia no encontrada');
   res.json(asistencia);
 });
 
-exports.eliminar = catchAsync(async (req, res) => {
-  if (!(await asistenciaService.eliminar(Number(req.params.id)))) {
-    throw new AppError(404, 'Asistencia no encontrada');
-  }
-  res.json({ message: 'Asistencia eliminada correctamente' });
+// Reemplaza al borrado: la asistencia queda anulada, con motivo, y se conserva
+exports.anular = catchAsync(async (req, res) => {
+  const asistencia = await asistenciaService.anular(Number(req.params.id), autoria(req));
+  if (!asistencia) throw new AppError(404, 'Asistencia no encontrada');
+  res.json(asistencia);
+});
+
+exports.historial = catchAsync(async (req, res) => {
+  res.json(await asistenciaService.historial(Number(req.params.id)));
 });
 
 exports.convertir = catchAsync(async (req, res) => {
   const { nombre_evento, area, empresa_id } = req.body;
-  const resultado = await asistenciaService.convertirEnTurno(Number(req.params.id), { nombre_evento, area, empresa_id });
+  const resultado = await asistenciaService.convertirEnTurno(
+    Number(req.params.id), { nombre_evento, area, empresa_id }, autoria(req)
+  );
   res.status(201).json(resultado);
 });
 

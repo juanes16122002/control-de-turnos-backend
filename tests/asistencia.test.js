@@ -1,6 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { pinValido, calcularDuracionHoras, fechaLocal, validarRango } = require('../helpers/asistencia');
+const {
+  pinValido, calcularDuracionHoras, fechaLocal, validarRango, normalizarNombre, nombreCoincide,
+} = require('../helpers/asistencia');
 
 test('pinValido acepta exactamente 4 dígitos', () => {
   assert.strictEqual(pinValido('1234'), true);
@@ -62,4 +64,28 @@ test('validarRango rechaza fechas futuras salvo la tolerancia', () => {
 test('validarRango rechaza fechas inválidas', () => {
   assert.match(validarRango('no-es-fecha', null), /entrada no es válida/);
   assert.match(validarRango('2026-01-01T08:00:00Z', 'xx', { ahora: new Date('2026-02-01') }), /salida no es válida/);
+});
+
+test('normalizarNombre quita tildes, mayúsculas y espacios extra', () => {
+  assert.strictEqual(normalizarNombre('  José   PÉREZ '), 'jose perez');
+  assert.strictEqual(normalizarNombre('Ana Muñoz'), 'ana munoz');
+  assert.strictEqual(normalizarNombre(null), '');
+});
+
+test('nombreCoincide: nombre y apellido en cualquier orden, sin tildes', () => {
+  assert.strictEqual(nombreCoincide('jose perez', 'José Pérez Soto'), true);
+  assert.strictEqual(nombreCoincide('Pérez José', 'José Pérez'), true);
+  assert.strictEqual(nombreCoincide('ANA MUÑOZ', 'Ana Muñoz'), true);
+});
+
+test('nombreCoincide exige palabras completas y al menos dos', () => {
+  assert.strictEqual(nombreCoincide('jose', 'José Pérez'), false);
+  assert.strictEqual(nombreCoincide('jose pe', 'José Pérez'), false);
+  assert.strictEqual(nombreCoincide('jose gomez', 'José Pérez'), false);
+  assert.strictEqual(nombreCoincide('', 'José Pérez'), false);
+});
+
+test('nombreCoincide acepta una sola palabra si el nombre registrado tiene una', () => {
+  assert.strictEqual(nombreCoincide('pedro', 'Pedro'), true);
+  assert.strictEqual(nombreCoincide('pedro rojas', 'Pedro'), false);
 });

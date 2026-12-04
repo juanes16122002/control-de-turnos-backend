@@ -55,7 +55,8 @@ const PIN_MSG = 'El PIN debe tener 4 dígitos numéricos';
 const idParam = param('id').isInt({ min: 1 }).withMessage('id inválido');
 
 const marcarAsistenciaValidator = [
-  body('empleado_id').isInt({ min: 1 }).withMessage('Selecciona un técnico válido'),
+  body('nombre').isString().withMessage('Escribe tu nombre').bail().trim()
+    .isLength({ min: 2, max: 120 }).withMessage('Escribe tu nombre y apellido'),
   body('pin').isString().withMessage(PIN_MSG).bail().matches(PIN_REGEX).withMessage(PIN_MSG),
   body('tipo').isIn(['entrada', 'salida']).withMessage('El tipo debe ser "entrada" o "salida"'),
   body('ubicacion').optional({ values: 'null' }).isObject().withMessage('ubicacion inválida'),
@@ -66,6 +67,14 @@ const marcarAsistenciaValidator = [
   body('ubicacion.precision_m').optional({ values: 'null' })
     .isFloat({ min: 0, max: 1000000 }).withMessage('Precisión inválida'),
   body('evento_id').optional({ values: 'null' }).isInt({ min: 1 }).withMessage('Evento inválido'),
+  handleErrors,
+];
+
+const misMarcasValidator = [
+  body('nombre').isString().withMessage('Escribe tu nombre').bail().trim()
+    .isLength({ min: 2, max: 120 }).withMessage('Escribe tu nombre y apellido'),
+  body('pin').isString().withMessage(PIN_MSG).bail().matches(PIN_REGEX).withMessage(PIN_MSG),
+  body('mes').optional({ values: 'falsy' }).matches(/^\d{4}-(0[1-9]|1[0-2])$/).withMessage('Mes inválido (AAAA-MM)'),
   handleErrors,
 ];
 
@@ -96,12 +105,19 @@ const asistenciaCrearValidator = [
   handleErrors,
 ];
 
+// Motivo de un cambio del administrador: queda en el historial de la asistencia
+const motivoObligatorio = body('motivo').isString().withMessage('Indica el motivo del cambio')
+  .bail().trim().isLength({ min: 3, max: 500 }).withMessage('El motivo debe tener entre 3 y 500 caracteres');
+const motivoOpcional = body('motivo').optional({ values: 'falsy' }).isString().trim()
+  .isLength({ max: 500 }).withMessage('El motivo no puede superar 500 caracteres');
+
 const asistenciaActualizarValidator = [
   idParam,
   fechaHora('entrada', 'entrada'),
   fechaHoraOpcional('salida', 'salida'),
   observacionRule,
   eventoIdAsistencia,
+  motivoObligatorio,
   handleErrors,
 ];
 
@@ -109,8 +125,11 @@ const asistenciaCerrarValidator = [
   idParam,
   fechaHoraOpcional('salida', 'salida'),
   observacionRule,
+  motivoOpcional,
   handleErrors,
 ];
+
+const asistenciaAnularValidator = [idParam, motivoObligatorio, handleErrors];
 
 const convertirTurnoValidator = [
   idParam,
@@ -125,7 +144,7 @@ const asistenciaFiltrosValidator = [
   query('desde').optional({ values: 'falsy' }).isISO8601().withMessage('"desde" debe ser YYYY-MM-DD'),
   query('hasta').optional({ values: 'falsy' }).isISO8601().withMessage('"hasta" debe ser YYYY-MM-DD'),
   query('empleado_id').optional({ values: 'falsy' }).isInt({ min: 1 }).withMessage('empleado_id inválido'),
-  query('estado').optional({ values: 'falsy' }).isIn(['abiertas', 'cerradas']).withMessage('estado inválido'),
+  query('estado').optional({ values: 'falsy' }).isIn(['abiertas', 'cerradas', 'anuladas']).withMessage('estado inválido'),
   query('evento_id').optional({ values: 'falsy' })
     .custom((v) => v === 'ninguno' || (Number.isInteger(Number(v)) && Number(v) > 0)).withMessage('evento_id inválido'),
   query('empresa_id').optional({ values: 'falsy' }).isInt({ min: 1 }).withMessage('empresa_id inválido'),
@@ -174,7 +193,8 @@ const geocercaValidator = [
 module.exports = {
   geocercaValidator,
   loginValidator, empleadoValidator, empleadoActualizarValidator, empresaValidator, turnoValidator,
-  marcarAsistenciaValidator, pinValidator, asistenciaCrearValidator, asistenciaActualizarValidator,
+  marcarAsistenciaValidator, misMarcasValidator, pinValidator, asistenciaCrearValidator, asistenciaActualizarValidator,
+  asistenciaAnularValidator,
   asistenciaCerrarValidator, convertirTurnoValidator, asistenciaFiltrosValidator, idParam, handleErrors,
   eventoValidator, eventoFiltrosValidator,
 };
