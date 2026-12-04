@@ -1,3 +1,5 @@
+// Migración de una sola vez desde la base SQLite antigua (horarios.db) a PostgreSQL.
+// No se ejecuta en el servidor: sqlite3 es dependencia de desarrollo (instalar con `npm install`).
 require('dotenv').config();
 const sqlite3 = require('sqlite3');
 const { pool } = require('./db');
