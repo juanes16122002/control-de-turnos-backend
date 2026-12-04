@@ -28,7 +28,7 @@ concurrency:
 
 env:
   PG_IMAGEN: postgres:17-alpine
-  TABLAS_A_VERIFICAR: empleados empresas turnos asistencias configuracion
+  TABLAS_A_VERIFICAR: empleados empresas turnos asistencias asistencias_historial eventos evento_empleados configuracion administradores   # todas menos refresh_tokens (cambia con cada inicio de sesión)
 
 jobs:
   respaldo:
