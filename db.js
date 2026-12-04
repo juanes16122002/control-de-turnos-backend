@@ -16,7 +16,7 @@ pool.on('error', (err) => {
 // mientras que el backend —que se conecta como el dueño de las tablas— no se ve afectado.
 const TABLAS = [
   'empleados', 'empresas', 'turnos', 'refresh_tokens', 'asistencias', 'configuracion', 'eventos', 'evento_empleados',
-  'asistencias_historial',
+  'asistencias_historial', 'administradores',
 ];
 
 async function initDb() {
@@ -223,10 +223,50 @@ async function initDb() {
       ADD COLUMN IF NOT EXISTS desactivado_en TIMESTAMPTZ
   `);
 
+  // Cuentas de administrador individuales: cada persona entra con su usuario y el historial
+  // registra quién hizo cada cambio. No se borran (el historial las nombra): se desactivan.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS administradores (
+      id SERIAL PRIMARY KEY,
+      usuario TEXT NOT NULL,
+      nombre TEXT NOT NULL,
+      contrasena_hash TEXT NOT NULL,
+      activo BOOLEAN NOT NULL DEFAULT TRUE,
+      creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      creado_por INTEGER,
+      desactivado_en TIMESTAMPTZ,
+      desactivado_por INTEGER,
+      contrasena_cambiada_en TIMESTAMPTZ,
+      ultimo_acceso TIMESTAMPTZ
+    )
+  `);
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS ux_administradores_usuario ON administradores (lower(usuario))');
+  await pool.query('ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS admin_id INTEGER');
+  await pool.query('ALTER TABLE asistencias_historial ADD COLUMN IF NOT EXISTS admin_id INTEGER');
+  await crearPrimerAdministrador();
+
   // Idempotente: no falla si RLS ya estaba activo
   for (const tabla of TABLAS) {
     await pool.query(`ALTER TABLE ${tabla} ENABLE ROW LEVEL SECURITY`);
   }
+}
+
+// Primera cuenta: si no hay ninguna, se crea con ADMIN_USER / ADMIN_PASS (el login de antes).
+// Desde ahí las cuentas se administran en el panel y esas variables ya no se usan para entrar.
+async function crearPrimerAdministrador() {
+  const { rows: [{ total }] } = await pool.query('SELECT COUNT(*)::int AS total FROM administradores');
+  if (total > 0) return;
+  if (!process.env.ADMIN_PASS) {
+    throw new Error('No hay cuentas de administrador: define ADMIN_PASS (y ADMIN_USER) para crear la primera.');
+  }
+  const bcrypt = require('bcryptjs');
+  const usuario = (process.env.ADMIN_USER || 'admin').trim();
+  const hash = await bcrypt.hash(process.env.ADMIN_PASS, 10);
+  await pool.query(`
+    INSERT INTO administradores (usuario, nombre, contrasena_hash)
+    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+  `, [usuario, process.env.ADMIN_NOMBRE?.trim() || usuario, hash]);
+  console.log(`[db] Cuenta de administrador inicial creada: ${usuario}`);
 }
 
 module.exports = { pool, initDb, infoConexion, TABLAS };

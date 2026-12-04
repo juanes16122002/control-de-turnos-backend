@@ -1,6 +1,7 @@
 require('dotenv').config();
 
-const REQUIRED_ENV = ['JWT_SECRET', 'ADMIN_PASS'];
+// ADMIN_PASS solo hace falta para crear la primera cuenta de administrador (ver db.js)
+const REQUIRED_ENV = ['JWT_SECRET'];
 const missingEnv = REQUIRED_ENV.filter((key) => !process.env[key]);
 if (missingEnv.length > 0) {
   console.error(`Faltan variables de entorno obligatorias: ${missingEnv.join(', ')}`);
@@ -28,6 +29,7 @@ const kioscoRoutes = require('./routes/kiosco.routes');
 const saludRoutes = require('./routes/salud.routes');
 const asistenciasRoutes = require('./routes/asistencias.routes');
 const eventosRoutes = require('./routes/eventos.routes');
+const administradoresRoutes = require('./routes/administradores.routes');
 const errorHandler = require('./middlewares/errorHandler');
 const { resolverSaltosProxy } = require('./config/proxy');
 
@@ -61,6 +63,7 @@ app.get('/', (req, res) => {
 });
 
 app.use(authRoutes);
+app.use(administradoresRoutes);
 // Rutas públicas: deben ir ANTES de los routers protegidos, porque estos aplican
 // verificarToken con router.use() a toda petición que pase por ellos.
 app.use(kioscoRoutes);

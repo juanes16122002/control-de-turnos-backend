@@ -524,16 +524,17 @@ function foto(a) {
   return Object.fromEntries(CAMPOS_HISTORIAL.map((k) => [k, a[k] ?? null]));
 }
 
-async function registrarHistorial(db, { asistencia, accion, usuario, motivo, antes, despues }) {
+async function registrarHistorial(db, { asistencia, accion, usuario, adminId, motivo, antes, despues }) {
   await db.query(`
     INSERT INTO asistencias_historial
-      (asistencia_id, empleado_id, empleado_nombre, accion, usuario, motivo, antes, despues)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      (asistencia_id, empleado_id, empleado_nombre, accion, usuario, motivo, antes, despues, admin_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
   `, [
     asistencia.id, asistencia.empleado_id, asistencia.empleado_nombre, accion,
     usuario || null, motivo?.trim() || null,
     antes ? JSON.stringify(foto(antes)) : null,
     despues ? JSON.stringify(foto(despues)) : null,
+    adminId || null,
   ]);
 }
 
@@ -572,7 +573,7 @@ exports.historial = async (id) => {
 // Cambios del administrador: todos quedan en el historial
 // ---------------------------------------------------------------------------
 
-exports.crear = async ({ empleado_id, entrada, salida, observacion, evento_id }, { usuario, motivo } = {}) => {
+exports.crear = async ({ empleado_id, entrada, salida, observacion, evento_id }, { usuario, adminId, motivo } = {}) => {
   const errorRango = validarRango(entrada, salida, { toleranciaMs: TOLERANCIA_FUTURO_MS });
   if (errorRango) throw new AppError(400, errorRango);
 
@@ -587,7 +588,7 @@ exports.crear = async ({ empleado_id, entrada, salida, observacion, evento_id },
       `, params);
       const creada = await obtenerPorId(rows[0].id, client);
       await registrarHistorial(client, {
-        asistencia: creada, accion: 'creada', usuario, motivo: motivo || observacion, despues: creada,
+        asistencia: creada, accion: 'creada', usuario, adminId, motivo: motivo || observacion, despues: creada,
       });
       return creada;
     });
@@ -598,7 +599,7 @@ exports.crear = async ({ empleado_id, entrada, salida, observacion, evento_id },
 
 // evento_id: undefined conserva el evento actual, null lo quita, número lo cambia.
 // El motivo es obligatorio (lo exige el validador) y queda en el historial con los valores anteriores.
-exports.actualizar = async (id, { entrada, salida, observacion, evento_id }, { usuario, motivo, accion = 'corregida' } = {}) => {
+exports.actualizar = async (id, { entrada, salida, observacion, evento_id }, { usuario, adminId, motivo, accion = 'corregida' } = {}) => {
   try {
     return await enTransaccion(async (client) => {
       const actual = await obtenerParaModificar(client, id);
@@ -628,7 +629,7 @@ exports.actualizar = async (id, { entrada, salida, observacion, evento_id }, { u
       `, [entrada, salida || null, origenEntrada, origenSalida, observacion ?? actual.observacion, eventoFinal, id]);
 
       const nueva = await obtenerPorId(id, client);
-      await registrarHistorial(client, { asistencia: nueva, accion, usuario, motivo, antes: actual, despues: nueva });
+      await registrarHistorial(client, { asistencia: nueva, accion, usuario, adminId, motivo, antes: actual, despues: nueva });
       return nueva;
     });
   } catch (err) {
@@ -636,20 +637,20 @@ exports.actualizar = async (id, { entrada, salida, observacion, evento_id }, { u
   }
 };
 
-exports.cerrar = async (id, { salida, observacion }, { usuario, motivo } = {}) => {
+exports.cerrar = async (id, { salida, observacion }, { usuario, adminId, motivo } = {}) => {
   const actual = await obtenerPorId(id);
   if (!actual) return null;
   if (actual.anulada) throw new AppError(409, 'Esta asistencia está anulada');
   if (!actual.abierta) throw new AppError(409, 'La asistencia ya tiene salida registrada');
   const fin = salida || new Date().toISOString();
   return exports.actualizar(id, { entrada: actual.entrada, salida: fin, observacion }, {
-    usuario, motivo: motivo || 'Salida registrada por el administrador', accion: 'cerrada',
+    usuario, adminId, motivo: motivo || 'Salida registrada por el administrador', accion: 'cerrada',
   });
 };
 
 // Las asistencias no se borran: se anulan con motivo. Siguen en la base y en el historial,
 // pero no cuentan en horas, exportaciones ni en el kiosco.
-exports.anular = async (id, { usuario, motivo }) => enTransaccion(async (client) => {
+exports.anular = async (id, { usuario, adminId, motivo }) => enTransaccion(async (client) => {
   const actual = await obtenerParaModificar(client, id);
   if (!actual) return null;
   if (actual.anulada) throw new AppError(409, 'Esta asistencia ya estaba anulada');
@@ -662,13 +663,13 @@ exports.anular = async (id, { usuario, motivo }) => enTransaccion(async (client)
     WHERE id = $1
   `, [id, usuario || null, motivo.trim()]);
   const nueva = await obtenerPorId(id, client);
-  await registrarHistorial(client, { asistencia: nueva, accion: 'anulada', usuario, motivo, antes: actual, despues: nueva });
+  await registrarHistorial(client, { asistencia: nueva, accion: 'anulada', usuario, adminId, motivo, antes: actual, despues: nueva });
   return nueva;
 });
 
 // Crea un turno (con cálculo de sueldo) a partir de una asistencia cerrada.
 // Transaccional: o se crea el turno y se vincula, o no pasa nada.
-exports.convertirEnTurno = async (id, { nombre_evento, area, empresa_id }, { usuario } = {}) => {
+exports.convertirEnTurno = async (id, { nombre_evento, area, empresa_id }, { usuario, adminId } = {}) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -708,7 +709,7 @@ exports.convertirEnTurno = async (id, { nombre_evento, area, empresa_id }, { usu
     );
     const despues = await obtenerPorId(id, client);
     await registrarHistorial(client, {
-      asistencia: despues, accion: 'convertida', usuario, motivo: `Turno #${turno.id}`, antes, despues,
+      asistencia: despues, accion: 'convertida', usuario, adminId, motivo: `Turno #${turno.id}`, antes, despues,
     });
     await client.query('COMMIT');
     return { asistencia: await obtenerPorId(id), turno };

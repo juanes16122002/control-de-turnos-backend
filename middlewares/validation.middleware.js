@@ -52,6 +52,29 @@ const turnoValidator = [
 // --- Asistencia ---
 const { PIN_REGEX } = require('../helpers/asistencia');
 const PIN_MSG = 'El PIN debe tener 4 dígitos numéricos';
+// Cuentas de administrador. Contraseña: 10 a 72 caracteres (72 es el límite de bcrypt)
+const CONTRASENA_MSG = 'La contraseña debe tener entre 10 y 72 caracteres';
+const reglaContrasena = (campo) => body(campo).isString().withMessage(CONTRASENA_MSG).bail()
+  .isLength({ min: 10, max: 72 }).withMessage(CONTRASENA_MSG);
+const reglaNombreAdmin = body('nombre').isString().withMessage('Escribe el nombre').bail().trim()
+  .isLength({ min: 2, max: 80 }).withMessage('El nombre debe tener entre 2 y 80 caracteres');
+
+const adminCrearValidator = [
+  body('usuario').isString().withMessage('Escribe el usuario').bail().trim()
+    .matches(/^[A-Za-z0-9._-]{3,40}$/)
+    .withMessage('El usuario debe tener de 3 a 40 caracteres: letras sin tilde, números, punto, guion o guion bajo'),
+  reglaNombreAdmin,
+  reglaContrasena('contrasena'),
+  handleErrors,
+];
+const adminNombreValidator = [reglaNombreAdmin, handleErrors];
+const adminContrasenaValidator = [reglaContrasena('contrasena'), handleErrors];
+const miContrasenaValidator = [
+  body('actual').isString().notEmpty().withMessage('Escribe tu contraseña actual'),
+  reglaContrasena('nueva'),
+  handleErrors,
+];
+
 const idParam = param('id').isInt({ min: 1 }).withMessage('id inválido');
 
 const marcarAsistenciaValidator = [
@@ -196,5 +219,6 @@ module.exports = {
   marcarAsistenciaValidator, misMarcasValidator, pinValidator, asistenciaCrearValidator, asistenciaActualizarValidator,
   asistenciaAnularValidator,
   asistenciaCerrarValidator, convertirTurnoValidator, asistenciaFiltrosValidator, idParam, handleErrors,
+  adminCrearValidator, adminNombreValidator, adminContrasenaValidator, miContrasenaValidator,
   eventoValidator, eventoFiltrosValidator,
 };
