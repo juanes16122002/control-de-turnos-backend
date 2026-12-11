@@ -46,6 +46,25 @@ exports.duplicar = catchAsync(async (req, res) => {
   res.status(201).json(turno);
 });
 
+exports.copiar = catchAsync(async (req, res) => {
+  const { id } = req.params;
+  const { empleado_id, empleado_ids, fecha } = req.body;
+
+  // Acepta un solo id (compatibilidad) o una lista de técnicos de destino.
+  const ids = [...new Set(
+    (Array.isArray(empleado_ids) && empleado_ids.length ? empleado_ids : [empleado_id])
+      .filter((v) => v !== undefined && v !== null && v !== '')
+      .map(Number)
+  )];
+
+  if (ids.length === 0) throw new AppError(400, 'Selecciona al menos un técnico de destino');
+
+  const resultado = await turnosService.copiar(Number(id), { empleado_ids: ids, fecha });
+  if (!resultado) throw new AppError(404, 'Turno original no encontrado');
+
+  res.status(201).json(resultado);
+});
+
 exports.porEmpleado = catchAsync(async (req, res) => {
   const rows = await turnosService.porEmpleado(req.params.id, req.query);
   res.json(rows);

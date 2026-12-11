@@ -40,25 +40,36 @@ exports.eliminar = async (id) => {
   return result.rowCount > 0;
 };
 
+const CAMPOS_TURNO = `
+  id, empleado_id, to_char(fecha, 'YYYY-MM-DD') AS fecha,
+  hora_entrada, hora_salida, empresa_id, nombre_evento, area
+`;
+
+async function buscarTurno(id) {
+  const { rows } = await pool.query(`SELECT ${CAMPOS_TURNO} FROM turnos WHERE id = $1`, [id]);
+  return rows[0] || null;
+}
+
+async function existeTurnoSimilar({ empleado_id, fecha, hora_entrada, nombre_evento, area, empresa_id }) {
+  const { rows } = await pool.query(`
+    SELECT id FROM turnos
+    WHERE empleado_id = $1 AND fecha = $2 AND hora_entrada = $3
+      AND COALESCE(nombre_evento, '') = COALESCE($4, '')
+      AND COALESCE(area, '') = COALESCE($5, '')
+      AND COALESCE(empresa_id, 0) = COALESCE($6, 0)
+  `, [empleado_id, fecha, hora_entrada, nombre_evento, area, empresa_id]);
+  return rows.length > 0;
+}
+
 exports.duplicar = async (id, nuevaFecha) => {
-  const { rows } = await pool.query('SELECT * FROM turnos WHERE id = $1', [id]);
-  const original = rows[0];
+  const original = await buscarTurno(id);
   if (!original) return null;
 
   if (!/^\d{4}-\d{2}-\d{2}$/.test(nuevaFecha)) {
     throw new AppError(400, 'Formato de fecha inválido. Usa YYYY-MM-DD');
   }
 
-  const duplicado = await pool.query(`
-    SELECT id FROM turnos
-    WHERE empleado_id = $1 AND fecha = $2 AND hora_entrada = $3
-      AND COALESCE(nombre_evento, '') = COALESCE($4, '')
-      AND COALESCE(area, '') = COALESCE($5, '')
-      AND COALESCE(empresa_id, 0) = COALESCE($6, 0)
-  `, [original.empleado_id, nuevaFecha, original.hora_entrada,
-       original.nombre_evento, original.area, original.empresa_id]);
-
-  if (duplicado.rows.length > 0) {
+  if (await existeTurnoSimilar({ ...original, fecha: nuevaFecha })) {
     throw new AppError(409, 'Ya existe un turno idéntico para ese técnico en esa fecha');
   }
 
@@ -73,6 +84,66 @@ exports.duplicar = async (id, nuevaFecha) => {
   };
 
   return exports.crear(data);
+};
+
+// Copia un turno a uno o varios técnicos (misma fecha si no se indica otra). El sueldo
+// se recalcula con las tarifas de cada técnico de destino. Los técnicos que ya tienen
+// un turno idéntico en esa fecha se omiten y se informan en `omitidos`.
+exports.copiar = async (id, { empleado_ids, fecha }) => {
+  const original = await buscarTurno(id);
+  if (!original) return null;
+
+  const nuevaFecha = fecha || original.fecha;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(nuevaFecha)) {
+    throw new AppError(400, 'Formato de fecha inválido. Usa YYYY-MM-DD');
+  }
+
+  const { rows: destinos } = await pool.query(
+    'SELECT id, nombre, activo FROM empleados WHERE id = ANY($1::int[])',
+    [empleado_ids]
+  );
+  const porId = new Map(destinos.map((emp) => [emp.id, emp]));
+
+  const faltantes = empleado_ids.filter((empId) => !porId.has(empId));
+  if (faltantes.length > 0) {
+    throw new AppError(404, `No se encontraron los técnicos con id: ${faltantes.join(', ')}`);
+  }
+
+  const inactivos = destinos.filter((emp) => emp.activo === false);
+  if (inactivos.length > 0) {
+    throw new AppError(400, `Estos técnicos están desactivados: ${inactivos.map((e) => e.nombre).join(', ')}`);
+  }
+
+  const creados = [];
+  const omitidos = [];
+
+  // Se respeta el orden en que llegaron los ids.
+  for (const empId of empleado_ids) {
+    const destino = porId.get(empId);
+
+    if (await existeTurnoSimilar({ ...original, empleado_id: empId, fecha: nuevaFecha })) {
+      omitidos.push({
+        empleado_id: empId,
+        empleado_nombre: destino.nombre,
+        motivo: 'Ya tiene un turno idéntico en esa fecha',
+      });
+      continue;
+    }
+
+    const turno = await exports.crear({
+      empleado_id: empId,
+      fecha: nuevaFecha,
+      hora_entrada: original.hora_entrada,
+      hora_salida: original.hora_salida,
+      empresa_id: original.empresa_id,
+      nombre_evento: original.nombre_evento,
+      area: original.area,
+    });
+
+    creados.push({ ...turno, empleado_nombre: destino.nombre });
+  }
+
+  return { creados, omitidos };
 };
 
 exports.porEmpleado = async (empleadoId, { anio, mes, empresa_id, desde, hasta }) => {
