@@ -49,6 +49,25 @@ const turnoValidator = [
   handleErrors,
 ];
 
+const turnoCopiarValidator = [
+  param('id').isInt({ min: 1 }).withMessage('id inválido'),
+  body('empleado_id').optional({ values: 'falsy' }).isInt({ min: 1 })
+    .withMessage('Técnico de destino inválido'),
+  body('empleado_ids').optional({ values: 'null' }).isArray({ min: 1, max: 500 })
+    .withMessage('Selecciona al menos un técnico de destino'),
+  body('empleado_ids.*').optional().isInt({ min: 1 }).withMessage('Hay un técnico de destino inválido'),
+  body('fecha').optional({ values: 'falsy' }).matches(/^\d{4}-\d{2}-\d{2}$/)
+    .withMessage('Formato de fecha inválido. Usa YYYY-MM-DD'),
+  body().custom((_, { req }) => {
+    const hayLista = Array.isArray(req.body.empleado_ids) && req.body.empleado_ids.length > 0;
+    if (!hayLista && !req.body.empleado_id) {
+      throw new Error('Selecciona al menos un técnico de destino');
+    }
+    return true;
+  }),
+  handleErrors,
+];
+
 // --- Asistencia ---
 const { PIN_REGEX } = require('../helpers/asistencia');
 const PIN_MSG = 'El PIN debe tener 4 dígitos numéricos';
@@ -220,5 +239,5 @@ module.exports = {
   asistenciaAnularValidator,
   asistenciaCerrarValidator, convertirTurnoValidator, asistenciaFiltrosValidator, idParam, handleErrors,
   adminCrearValidator, adminNombreValidator, adminContrasenaValidator, miContrasenaValidator,
-  eventoValidator, eventoFiltrosValidator,
+  eventoValidator, eventoFiltrosValidator, turnoCopiarValidator,
 };
